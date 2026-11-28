@@ -150,6 +150,7 @@ class Mux:
         self._closing = False
         self.last_notifications: dict[int, bytes] = {}  # last packet of each notification, for clients that join later
         self.forwarded = 0
+        self.orphan_replies: dict[int, int] = {}  # replies nobody was waiting for, per cmd
         self.clock = time.monotonic
 
     # ---- upstream ----
@@ -273,6 +274,8 @@ class Mux:
         if packet.type == TYPE_NOTIFICATION:
             self.last_notifications[packet.cmd] = payload
         owner = None if packet.type in (TYPE_REQUEST, TYPE_NOTIFICATION) else self._take_owner(packet.cmd)
+        if owner is None and packet.type not in (TYPE_REQUEST, TYPE_NOTIFICATION):
+            self.orphan_replies[packet.cmd] = self.orphan_replies.get(packet.cmd, 0) + 1
         if owner is None:
             for client in list(self.clients.values()):
                 self._send_to(client, packet)
@@ -319,6 +322,15 @@ class Mux:
     def expect(self, cmd: int, owner: int = RELAY_OWNER) -> None:
         """Remember who sent a request, so its reply goes back to that client."""
         self.pending.setdefault(cmd, deque()).append((owner, self.clock()))
+
+    def _unanswered(self, owner: int) -> dict:
+        """The requests of one client still waiting for a reply, per cmd."""
+        found = {}
+        for cmd, queue in self.pending.items():
+            n = sum(1 for who, _ in queue if who == owner)
+            if n:
+                found[str(cmd)] = n
+        return found
 
     def _take_owner(self, cmd: int) -> int | None:
         queue = self.pending.get(cmd)
@@ -390,7 +402,9 @@ class Mux:
                                  seconds=round(self.clock() - started, 1), clients=len(self.clients),
                                  closed_by=client.closed_by, code=client.close_code, sent=client.sent,
                                  received=client.received, last_cmd=client.last_cmd,
-                                 requests={str(k): v for k, v in sorted(client.cmds.items())})
+                                 requests={str(k): v for k, v in sorted(client.cmds.items())},
+                                 unanswered=self._unanswered(conn),
+                                 orphan_replies={str(k): v for k, v in sorted(self.orphan_replies.items())})
             if not self.clients:
                 self._schedule_idle()
 
