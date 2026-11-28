@@ -92,6 +92,11 @@ class Downstream:
         self.local = bool(peer) and peer[0] == "127.0.0.1"
         self.client_id: str | None = None  # the client's own id, from its first packet
         self.closed = False
+        self.closed_by: str | None = None  # "client", "client_eof" or "relay"
+        self.close_code: int | None = None
+        self.sent = self.received = 0  # packets from and to this client
+        self.last_cmd: int | None = None
+        self.cmds: dict[int, int] = {}  # requests per cmd, for the log
 
     @property
     def label(self) -> str:
@@ -100,9 +105,11 @@ class Downstream:
     def send(self, frame: bytes) -> None:
         if not self.closed:
             self.writer.write(frame)
+            self.received += 1
 
-    def close(self, code: int, reason: str = "") -> None:
+    def close(self, code: int, reason: str = "", by: str = "relay") -> None:
         if not self.closed:
+            self.closed_by, self.close_code = self.closed_by or by, self.close_code or code
             try:
                 self.writer.write(server_frame(close_payload(code, reason), OP_CLOSE))
                 self.writer.close()
@@ -119,6 +126,7 @@ class Upstream:
         self.task: asyncio.Task | None = None
         self.ping_task: asyncio.Task | None = None
         self.close_code: int | None = None
+        self.close_reason = ""
 
     def send(self, payload: bytes, opcode: int = OP_BINARY) -> None:
         self.writer.write(masked_frame(payload, opcode))
@@ -235,11 +243,12 @@ class Mux:
         except (ConnectionError, OSError, RuntimeError):
             pass
         code = up.close_code or CLOSE_GOING_AWAY
-        self.relay.log.write(event="mux_upstream_end", code=code, clients=len(self.clients))
+        reason = up.close_reason or "scope connection lost"
+        self.relay.log.write(event="mux_upstream_end", code=code, reason=reason, clients=len(self.clients))
         # Pass the scope's own close code on (4409 when the app holds the scope directly), so clients
         # see what they would have seen talking to the scope.
         for client in list(self.clients.values()):
-            client.close(code, "scope connection lost")
+            client.close(code, reason)
 
     def _from_scope(self, up: Upstream, opcode: int, payload: bytes) -> None:
         if opcode == OP_PING:
@@ -247,6 +256,7 @@ class Mux:
             return
         if opcode == OP_CLOSE:
             up.close_code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else CLOSE_GOING_AWAY
+            up.close_reason = payload[2:].decode("utf-8", "replace")
             self.relay.log.write(event="ws_close", conn=0, source="scope", code=up.close_code,
                                  reason=payload[2:].decode("latin-1"))
             return
@@ -370,14 +380,17 @@ class Mux:
         finally:
             self.clients.pop(conn, None)
             if not client.closed:
-                client.closed = True
+                client.closed, client.closed_by = True, client.closed_by or "client_eof"
                 try:
                     writer.close()
                 except (ConnectionError, OSError, RuntimeError):
                     pass
             self._update_metric()
             self.relay.log.write(event="mux_client_end", conn=conn, peer=str(peer),
-                                 seconds=round(self.clock() - started, 1), clients=len(self.clients))
+                                 seconds=round(self.clock() - started, 1), clients=len(self.clients),
+                                 closed_by=client.closed_by, code=client.close_code, sent=client.sent,
+                                 received=client.received, last_cmd=client.last_cmd,
+                                 requests={str(k): v for k, v in sorted(client.cmds.items())})
             if not self.clients:
                 self._schedule_idle()
 
@@ -388,7 +401,7 @@ class Mux:
             return True
         if opcode == OP_CLOSE:
             code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1000
-            client.close(code)
+            client.close(code, by="client")
             return False
         if opcode != OP_BINARY:
             return True
@@ -407,8 +420,11 @@ class Mux:
                 self.header = {1: packet.major_version, 2: packet.minor_version, 3: packet.device_id}
                 self._set_link(up)
         self._log_packet(client.conn, client.label, payload)
+        client.sent += 1
+        client.last_cmd = packet.cmd
         if packet.type == TYPE_REQUEST:
             self.expect(packet.cmd, client.conn)
+            client.cmds[packet.cmd] = client.cmds.get(packet.cmd, 0) + 1
         packet.client_id = self.client_id
         up.send(packet.SerializeToString())
         if first:

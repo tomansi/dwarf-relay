@@ -259,6 +259,9 @@ def test_a_client_leaving_keeps_the_others_and_the_last_one_closes_the_scope_con
             assert s.relay.mux.up is not None
             two.close()
             await asyncio.sleep(0.5)
+            end = [e for e in s.events.items if e["event"] == "mux_client_end"]
+            assert end[-1]["closed_by"] == "client_eof" and end[-1]["requests"] == {"11023": 1}
+            assert end[-1]["sent"] == 1 and end[-1]["received"] == 1
             assert s.relay.mux.up is None and s.relay.app_link is None
             again = await s.client("again")  # a new client opens a fresh connection
             await again.send(11023, b"y")
@@ -273,6 +276,7 @@ def test_scope_held_by_the_app_directly_passes_4409_on():
             client = await s.client("c")
             frame = await client.frame()
             assert frame[0] == mux.OP_CLOSE and int.from_bytes(frame[1][:2], "big") == 4409
+            assert frame[1][2:] == b"DEVICE_OCCUPIED"  # the scope's own reason, passed on
     asyncio.run(run())
 
 
