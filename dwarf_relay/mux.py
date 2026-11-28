@@ -22,6 +22,7 @@ import hashlib
 import os
 import time
 import uuid
+from email.utils import formatdate
 from collections import deque
 
 from .protocol import base
@@ -395,8 +396,10 @@ class Mux:
             writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             writer.close()
             return
-        writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                      f"Sec-WebSocket-Accept: {accept_key(key)}\r\n\r\n").encode())
+        # The same headers as the scope's own server (libhv/1.3.3), so a client sees no difference.
+        writer.write(("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nContent-Length: 0\r\n"
+                      f"Date: {formatdate(usegmt=True)}\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n"
+                      "Server: libhv/1.3.3\r\nUpgrade: websocket\r\n\r\n").encode())
         client = Downstream(conn, peer, writer)
         client.opened = self.clock()
         self.relay.log.write(event="mux_client_open", conn=conn, peer=str(peer), clients=len(self.clients) + 1)
