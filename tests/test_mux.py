@@ -54,6 +54,8 @@ class FakeScope:
                 for opcode, payload in frames:
                     if opcode == mux.OP_PING:
                         writer.write(mux.server_frame(payload, mux.OP_PONG))
+                    if opcode == mux.OP_TEXT:  # the app's text channel: answer it
+                        writer.write(mux.server_frame(b"re:" + payload, mux.OP_TEXT))
                     if opcode != mux.OP_BINARY:
                         continue
                     p = base.WsPacket.FromString(payload)
@@ -247,6 +249,20 @@ def test_host_slave_notification_reaches_clients_without_the_lock():
             await late.send(11027)
             got = [await late.packet() for _ in range(2)]
             assert [p.data for p in got if p.cmd == mux.CMD_NOTIFY_HOST_SLAVE_MODE] == [b"\x08\x01"]
+    asyncio.run(run())
+
+
+def test_text_frames_reach_the_scope_and_its_text_answers_go_to_text_clients_only():
+    async def run():
+        async with Setup() as s:
+            app, alpaca = await s.client("app"), await s.client("alpaca")
+            app.writer.write(mux.masked_frame(b'{"heartbeat":1}', mux.OP_TEXT))
+            await app.writer.drain()
+            assert await app.frame() == (mux.OP_TEXT, b're:{"heartbeat":1}')
+            assert await alpaca.nothing()  # a binary-only client never sees the text channel
+            texts = [e for e in s.events.items if e["event"] == "mux_text"]
+            assert [t["source"] for t in texts] == ["mcp", "scope"]  # test clients connect from 127.0.0.1
+            assert texts[0]["text"] == '{"heartbeat":1}' and texts[1]["to"] == [texts[0]["conn"]]
     asyncio.run(run())
 
 

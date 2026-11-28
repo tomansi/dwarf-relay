@@ -36,6 +36,7 @@ IDLE_CLOSE_S = 10.0  # keep the scope connection this long after the last client
 PENDING_TTL_S = 300.0  # a request with no reply by then is forgotten (a first GOTO can take 60-120 s)
 UPSTREAM_PING_S = 15.0
 CONNECT_TIMEOUT_S = 10.0
+MAX_TEXT_LOG = 300
 CLOSE_GOING_AWAY, CLOSE_INTERNAL = 1001, 1011
 RELAY_OWNER = 0  # requests the relay itself sent (REST, MCP, inject)
 CMD_SET_MASTER_LOCK = 13004  # CMD_SYSTEM_SET_MASTERLOCK: a client claims the scope for itself
@@ -128,7 +129,8 @@ class Downstream:
         self.cmds: dict[int, int] = {}  # requests per cmd, for the log
         self.pings = 0  # WebSocket pings from the client
         self.first_ping_s: float | None = None
-        self.other_frames: dict[int, int] = {}  # opcodes other than binary, ping and close
+        self.other_frames: dict[int, int] = {}  # opcodes other than binary, text, ping and close
+        self.texts = 0  # text frames from the client: the app has a text channel next to the binary one
 
     @property
     def label(self) -> str:
@@ -293,6 +295,15 @@ class Mux:
             self.relay.log.write(event="ws_close", conn=0, source="scope", code=up.close_code,
                                  reason=payload[2:].decode("latin-1"))
             return
+        if opcode == OP_TEXT:
+            # The scope's side of the app's text channel. It carries no client id, so it goes to the clients
+            # that use text (the app), not to the binary-only ones.
+            talkers = [c for c in self.clients.values() if c.texts]
+            self.relay.log.write(event="mux_text", conn=0, source="scope", to=[c.conn for c in talkers],
+                                 text=payload[:MAX_TEXT_LOG].decode("utf-8", "replace"))
+            for client in talkers:
+                client.send(server_frame(payload, OP_TEXT))
+            return
         if opcode != OP_BINARY:
             return
         self._log_packet(0, "scope", payload)
@@ -444,7 +455,7 @@ class Mux:
                                  closed_by=client.closed_by, code=client.close_code, sent=client.sent,
                                  received=client.received, last_cmd=client.last_cmd,
                                  requests={str(k): v for k, v in sorted(client.cmds.items())},
-                                 unanswered=self._unanswered(conn), pings=client.pings,
+                                 unanswered=self._unanswered(conn), pings=client.pings, texts=client.texts,
                                  first_ping_s=client.first_ping_s,
                                  other_frames={str(k): v for k, v in client.other_frames.items()},
                                  orphan_replies={str(k): v for k, v in sorted(self.orphan_replies.items())})
@@ -463,10 +474,16 @@ class Mux:
             code = int.from_bytes(payload[:2], "big") if len(payload) >= 2 else 1000
             client.close(code, by="client")
             return False
+        up = self.up
+        if opcode == OP_TEXT and up is not None:
+            client.texts += 1
+            self.relay.log.write(event="mux_text", conn=client.conn, source=client.label,
+                                 text=payload[:MAX_TEXT_LOG].decode("utf-8", "replace"))
+            up.send(payload, OP_TEXT)
+            return True
         if opcode != OP_BINARY:
             client.other_frames[opcode] = client.other_frames.get(opcode, 0) + 1
             return True
-        up = self.up
         if up is None:
             client.close(CLOSE_GOING_AWAY, "scope connection lost")
             return False
