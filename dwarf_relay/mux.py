@@ -116,6 +116,7 @@ class Downstream:
 
     def __init__(self, conn: int, peer, writer):
         self.conn, self.peer, self.writer = conn, peer, writer
+        self.opened = 0.0
         self.local = bool(peer) and peer[0] == "127.0.0.1"
         self.client_id: str | None = None  # the client's own id, from its first packet
         self.closed = False
@@ -124,6 +125,9 @@ class Downstream:
         self.sent = self.received = 0  # packets from and to this client
         self.last_cmd: int | None = None
         self.cmds: dict[int, int] = {}  # requests per cmd, for the log
+        self.pings = 0  # WebSocket pings from the client
+        self.first_ping_s: float | None = None
+        self.other_frames: dict[int, int] = {}  # opcodes other than binary, ping and close
 
     @property
     def label(self) -> str:
@@ -394,7 +398,12 @@ class Mux:
         writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       f"Sec-WebSocket-Accept: {accept_key(key)}\r\n\r\n").encode())
         client = Downstream(conn, peer, writer)
+        client.opened = self.clock()
         self.relay.log.write(event="mux_client_open", conn=conn, peer=str(peer), clients=len(self.clients) + 1)
+        # The client's handshake, without the key: which library it is and what it asks for.
+        self.relay.log.write(event="ws_handshake", conn=conn, source=client.label,
+                             text="\r\n".join(l for l in stream.handshake.decode("latin-1").split("\r\n")
+                                               if not l.lower().startswith("sec-websocket-key")))
         try:
             await self.ensure_upstream()
         except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
@@ -432,7 +441,9 @@ class Mux:
                                  closed_by=client.closed_by, code=client.close_code, sent=client.sent,
                                  received=client.received, last_cmd=client.last_cmd,
                                  requests={str(k): v for k, v in sorted(client.cmds.items())},
-                                 unanswered=self._unanswered(conn),
+                                 unanswered=self._unanswered(conn), pings=client.pings,
+                                 first_ping_s=client.first_ping_s,
+                                 other_frames={str(k): v for k, v in client.other_frames.items()},
                                  orphan_replies={str(k): v for k, v in sorted(self.orphan_replies.items())})
             if not self.clients:
                 self._schedule_idle()
@@ -440,6 +451,9 @@ class Mux:
     def _from_client(self, client: Downstream, opcode: int, payload: bytes) -> bool:
         """Handle one frame from a client. False when the client is done."""
         if opcode == OP_PING:
+            client.pings += 1
+            if client.first_ping_s is None:
+                client.first_ping_s = round(self.clock() - client.opened, 1)
             client.send(server_frame(payload, OP_PONG))
             return True
         if opcode == OP_CLOSE:
@@ -447,6 +461,7 @@ class Mux:
             client.close(code, by="client")
             return False
         if opcode != OP_BINARY:
+            client.other_frames[opcode] = client.other_frames.get(opcode, 0) + 1
             return True
         up = self.up
         if up is None:

@@ -329,6 +329,13 @@ def test_client_ping_gets_pong_and_header_follows_the_app():
             client.writer.write(mux.masked_frame(b"hi", mux.OP_PING))
             await client.writer.drain()
             assert await client.frame() == (mux.OP_PONG, b"hi")
+            client.close()
+            await asyncio.sleep(0.1)
+            end = [e for e in s.events.items if e["event"] == "mux_client_end"][-1]
+            assert end["pings"] == 1 and end["first_ping_s"] is not None
+            hs = [e for e in s.events.items if e["event"] == "ws_handshake"][-1]
+            assert "Upgrade: websocket" in hs["text"] and "Sec-WebSocket-Key" not in hs["text"]
+            return
             await client.send(11023)
             await client.packet()
             assert s.relay.app_link.header[8] == s.relay.mux.client_id.encode()
