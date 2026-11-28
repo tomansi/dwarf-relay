@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import api, ftp
+from . import api, ftp, mux
 from .client import ConnectionLost
 from .endpoints import ensure_token
 from .metrics import Metrics, command_name, summary
@@ -215,6 +215,7 @@ class Relay:
         self._capture_flag = False
         self._capture_seen = float("-inf")
         self.clock = time.monotonic
+        self.mux = None  # the multi-client mode, when DWARF3_MUX=on
 
     @property
     def capture_running(self) -> bool:
@@ -249,6 +250,8 @@ class Relay:
     @property
     def app_connected(self) -> bool:
         """True while the DWARFLAB app, not a local tool, holds a control connection."""
+        if self.mux is not None:  # multi-client mode: any client from another host
+            return any(not client.local for client in self.mux.clients.values())
         return self.app_link is not None and not self.app_link.local
 
     def _upstream_port(self, port: int) -> int:
@@ -282,6 +285,10 @@ class Relay:
     async def handle(self, port: int, reader, writer) -> None:
         self.connection_id += 1
         conn = self.connection_id
+        if port == CONTROL_PORT and self.mux is not None:
+            # Multi-client mode: the relay holds the one scope connection and serves every client on it.
+            await self.mux.handle_client(conn, reader, writer)
+            return
         peer = writer.get_extra_info("peername")
         local = self.is_local(peer)
         self.log.write(event="open", conn=conn, port=port, peer=str(peer))
@@ -392,6 +399,8 @@ class Relay:
             if time.monotonic() > end:
                 raise RuntimeError("app frame still in progress")
             await asyncio.sleep(0.005)
+        if self.mux is not None:
+            self.mux.expect(cmd)  # its reply is the relay's, not a client's
         link.writer.write(client_frame(link.packet(module, cmd, data)))
         await link.writer.drain()
         self.log.write(event="inject", conn=link.conn, module=module, cmd=cmd, data=data.hex())
@@ -515,6 +524,9 @@ async def probe_scope(relay: Relay, upstream: str, down_interval: float = 2.0, u
 async def run(upstream: str, listen: str, log_dir: Path, mcp_port: int = 9902) -> None:
     log = Log(log_dir / f"proxy-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
     relay = Relay(upstream, log)
+    if mux.enabled():
+        relay.mux = mux.Mux(relay, upstream)
+        print("Multi-client mode: the relay holds the scope connection and shares it between all clients.", flush=True)
     await relay.serve(listen)
     await asyncio.start_server(relay.handle_inject, "127.0.0.1", INJECT_PORT)
     await asyncio.get_running_loop().create_datagram_endpoint(

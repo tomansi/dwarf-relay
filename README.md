@@ -55,6 +55,18 @@ dwarf-relay proxy --log-dir data/proxy
 dwarf-relay nudge --angle 0 --length 0.8 --seconds 2
 ```
 
+### Multi-client mode
+
+The scope serves one control connection at a time. While the DWARFLAB app holds it, every other client gets `4409 DEVICE_OCCUPIED`. Without the app, a new connection silently drops the previous one. Set `DWARF3_MUX=on` and the relay holds that one connection itself and shares it between all its clients: the app, an ASCOM/Alpaca driver such as dwarfAlp, a planner such as Nebulis, and the relay's own tools. Each client just uses the relay's address instead of the scope's.
+
+- Requests go out with the relay's client id, because the scope serves only the first client id of a connection.
+- Each reply goes back only to the client that asked, with its own client id, in the order the requests were sent.
+- Notifications go to every client. A client that joins later gets the last notification of each kind.
+- The connection to the scope opens with the first client and closes 10 s after the last one leaves.
+- If the scope drops the connection, every client is closed with the scope's own code (4409 when the app holds the scope directly), and can reconnect.
+
+It is off by default. With it on, a client that talks to the scope directly while the relay holds it drops the relay, so point every client at the relay. `app_connected` in `status` then means any client from another host.
+
 ### FTP passthrough
 
 Some tools read the scope's files over FTP and use one address for both control and files. Set `DWARF3_FTP=on` and they can use the relay's address for files too. It is off by default, because port 21 may be taken on the host. `DWARF3_FTP_PORT` changes the port.

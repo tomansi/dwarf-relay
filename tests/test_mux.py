@@ -1,0 +1,307 @@
+"""Multi-client mode against a fake scope that follows the rules measured on a DWARF 3 (V1.5.5.1):
+
+- one connection serves only the client_id of its first message, and drops the others silently;
+- a new connection drops the previous one (last connection wins), or gets 4409 while the app holds the scope;
+- replies echo the client_id; notifications go to the live connection.
+"""
+import asyncio
+import base64
+import hashlib
+import os
+from types import SimpleNamespace
+
+from dwarf_relay import mux
+from dwarf_relay.protocol import base
+from dwarf_relay.proxy import CONTROL_PORT, Relay, RelayClient, WsStream
+
+NO_REPLY_CMD = 11050  # the scope does not always answer this one
+
+
+def packet(cmd: int, client_id: str, data: bytes = b"", type_: int = 0, module: int = 3) -> bytes:
+    return base.WsPacket(major_version=1, minor_version=7, device_id=2, module_id=module, cmd=cmd, type=type_,
+                         data=data, client_id=client_id).SerializeToString()
+
+
+class FakeScope:
+    def __init__(self, occupied: bool = False):
+        self.occupied = occupied
+        self.connections = 0
+        self.live = None  # (writer, client_id holder)
+        self.seen_client_ids: set[str] = set()
+        self.requests: list[tuple[int, bytes]] = []
+
+    async def handle(self, reader, writer):
+        stream = WsStream()
+        while stream.handshake is None:
+            chunk = await reader.read(65536)
+            if not chunk:
+                return
+            frames = stream.feed(chunk)
+        key = next(l.split(b":", 1)[1].strip() for l in stream.handshake.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key"))
+        accept = base64.b64encode(hashlib.sha1(key + mux.WS_GUID).digest())
+        writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        self.connections += 1
+        if self.occupied:
+            writer.write(mux.server_frame(mux.close_payload(4409, "DEVICE_OCCUPIED"), mux.OP_CLOSE))
+            writer.close()
+            return
+        if self.live is not None:  # last connection wins
+            self.live[0].close()
+        state = [writer, None]
+        self.live = state
+        try:
+            while True:
+                for opcode, payload in frames:
+                    if opcode == mux.OP_PING:
+                        writer.write(mux.server_frame(payload, mux.OP_PONG))
+                    if opcode != mux.OP_BINARY:
+                        continue
+                    p = base.WsPacket.FromString(payload)
+                    if state[1] is None:
+                        state[1] = p.client_id
+                    if p.client_id != state[1]:
+                        continue  # dropped silently
+                    self.seen_client_ids.add(p.client_id)
+                    self.requests.append((p.cmd, p.data))
+                    if p.cmd != NO_REPLY_CMD:
+                        writer.write(mux.server_frame(packet(p.cmd, p.client_id, p.data, type_=3)))
+                await writer.drain()
+                chunk = await reader.read(65536)
+                if not chunk:
+                    return
+                frames = stream.feed(chunk)
+        except (ConnectionError, OSError):
+            return
+        finally:
+            if self.live is state:
+                self.live = None
+
+    async def notify(self, cmd: int, data: bytes = b"") -> None:
+        writer, client_id = self.live
+        writer.write(mux.server_frame(packet(cmd, client_id or "", data, type_=2)))
+        await writer.drain()
+
+
+class WsClient:
+    def __init__(self, port: int, client_id: str):
+        self.port, self.client_id = port, client_id
+        self.stream = WsStream()
+        self.inbox: list = []
+
+    async def connect(self):
+        self.reader, self.writer = await asyncio.open_connection("127.0.0.1", self.port)
+        key = base64.b64encode(os.urandom(16))
+        self.writer.write(b"GET /?client_id=x HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+                          + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        await self.writer.drain()
+        while self.stream.handshake is None:
+            self.inbox += self.stream.feed(await self.reader.read(65536))
+        assert b" 101 " in self.stream.handshake.split(b"\r\n")[0] + b" "
+        return self
+
+    async def send(self, cmd: int, data: bytes = b"", type_: int = 0):
+        self.writer.write(mux.masked_frame(packet(cmd, self.client_id, data, type_)))
+        await self.writer.drain()
+
+    async def frame(self, timeout: float = 2.0):
+        while not self.inbox:
+            chunk = await asyncio.wait_for(self.reader.read(65536), timeout)
+            if not chunk:
+                return None
+            self.inbox += self.stream.feed(chunk)
+        return self.inbox.pop(0)
+
+    async def packet(self, timeout: float = 2.0):
+        frame = await self.frame(timeout)
+        assert frame is not None and frame[0] == mux.OP_BINARY, frame
+        return base.WsPacket.FromString(frame[1])
+
+    async def nothing(self, timeout: float = 0.3) -> bool:
+        try:
+            return await self.frame(timeout) is None
+        except asyncio.TimeoutError:
+            return True
+
+    def close(self):
+        self.writer.close()
+
+
+class Events:
+    def __init__(self):
+        self.items: list[dict] = []
+
+    def write(self, **event):
+        self.items.append(event)
+
+
+class Setup:
+    def __init__(self, occupied: bool = False, idle: float = 0.2):
+        self.occupied, self.idle = occupied, idle
+
+    async def __aenter__(self):
+        self.scope = FakeScope(self.occupied)
+        self.scope_server = await asyncio.start_server(self.scope.handle, "127.0.0.1", 0)
+        self.events = Events()
+        self.relay = Relay("127.0.0.1", log=self.events)
+        self.relay.mux = mux.Mux(self.relay, "127.0.0.1", upstream_port=self.scope_server.sockets[0].getsockname()[1],
+                                 idle_close_s=self.idle)
+        self.server = await asyncio.start_server(lambda r, w: self.relay.handle(CONTROL_PORT, r, w), "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def client(self, client_id: str) -> WsClient:
+        return await WsClient(self.port, client_id).connect()
+
+    async def __aexit__(self, *exc):
+        await self.relay.mux.close()
+        self.server.close()
+        self.scope_server.close()
+
+
+def test_two_clients_share_one_scope_connection_and_get_their_own_replies():
+    async def run():
+        async with Setup() as s:
+            app, alpaca = await s.client("app-id"), await s.client("alpaca-id")
+            await app.send(11023, b"from app")
+            await alpaca.send(16102, b"from alpaca")
+            a, b = await app.packet(), await alpaca.packet()
+            assert (a.cmd, a.data, a.client_id) == (11023, b"from app", "app-id")
+            assert (b.cmd, b.data, b.client_id) == (16102, b"from alpaca", "alpaca-id")
+            assert await app.nothing() and await alpaca.nothing()  # no one gets the other's reply
+            assert s.scope.connections == 1 and s.scope.seen_client_ids == {s.relay.mux.client_id}
+    asyncio.run(run())
+
+
+def test_same_command_from_two_clients_goes_back_in_order():
+    async def run():
+        async with Setup() as s:
+            one, two = await s.client("one"), await s.client("two")
+            await one.send(11023, b"1")
+            await two.send(11023, b"2")
+            await one.send(11023, b"3")
+            assert [(await one.packet()).data, (await one.packet()).data] == [b"1", b"3"]
+            assert (await two.packet()).data == b"2"
+    asyncio.run(run())
+
+
+def test_notifications_go_to_every_client_with_its_own_client_id():
+    async def run():
+        async with Setup() as s:
+            one, two = await s.client("one"), await s.client("two")
+            await one.send(11023)  # the first packet tells the relay each client's id
+            await two.send(11023)
+            await one.packet(), await two.packet()
+            await s.scope.notify(15292, b"\x08\x01")
+            n1, n2 = await one.packet(), await two.packet()
+            assert (n1.cmd, n1.type, n1.client_id) == (15292, 2, "one")
+            assert (n2.cmd, n2.type, n2.client_id) == (15292, 2, "two")
+    asyncio.run(run())
+
+
+def test_a_client_that_joins_later_gets_the_last_notification_of_each_kind():
+    async def run():
+        async with Setup() as s:
+            first = await s.client("first")
+            await first.send(11023)
+            await first.packet()
+            await s.scope.notify(15292, b"\x08\x01")
+            await s.scope.notify(15292, b"\x08\x02")
+            await s.scope.notify(15243, b"\x08\x03")
+            for _ in range(3):
+                await first.packet()
+            late = await s.client("late")
+            assert await late.nothing()  # nothing before its first packet: its client_id is not known yet
+            await late.send(11027)
+            got = [await late.packet() for _ in range(3)]
+            notes = {(p.cmd, p.data) for p in got if p.type == 2}
+            assert notes == {(15292, b"\x08\x02"), (15243, b"\x08\x03")}
+            assert all(p.client_id == "late" for p in got)
+            assert s.scope.connections == 1
+    asyncio.run(run())
+
+
+def test_the_relays_own_commands_share_the_connection_and_their_replies_reach_no_client():
+    async def run():
+        async with Setup() as s:
+            app = await s.client("app")
+            await app.send(11023)
+            await app.packet()
+            loop = asyncio.get_running_loop()
+            inbox = RelayClient(s.relay, loop).inbox
+            await s.relay.inject(3, 11027, b"relay")
+            await asyncio.sleep(0.1)
+            got = [inbox.get_nowait() for _ in range(inbox.qsize())]
+            assert (11027, 3) in [(cmd, t) for cmd, t, _ in got]
+            assert await app.nothing()
+            assert s.scope.connections == 1
+    asyncio.run(run())
+
+
+def test_unanswered_request_does_not_steal_a_later_reply():
+    async def run():
+        async with Setup() as s:
+            one, two = await s.client("one"), await s.client("two")
+            await one.send(NO_REPLY_CMD)
+            await two.send(11023, b"x")
+            assert (await two.packet()).data == b"x"
+            assert await one.nothing()
+    asyncio.run(run())
+
+
+def test_a_client_leaving_keeps_the_others_and_the_last_one_closes_the_scope_connection_after_a_while():
+    async def run():
+        async with Setup(idle=0.2) as s:
+            one, two = await s.client("one"), await s.client("two")
+            one.close()
+            await asyncio.sleep(0.05)
+            await two.send(11023, b"still here")
+            assert (await two.packet()).data == b"still here"
+            assert s.relay.mux.up is not None
+            two.close()
+            await asyncio.sleep(0.5)
+            assert s.relay.mux.up is None and s.relay.app_link is None
+            again = await s.client("again")  # a new client opens a fresh connection
+            await again.send(11023, b"y")
+            assert (await again.packet()).data == b"y"
+            assert s.scope.connections == 2
+    asyncio.run(run())
+
+
+def test_scope_held_by_the_app_directly_passes_4409_on():
+    async def run():
+        async with Setup(occupied=True) as s:
+            client = await s.client("c")
+            frame = await client.frame()
+            assert frame[0] == mux.OP_CLOSE and int.from_bytes(frame[1][:2], "big") == 4409
+    asyncio.run(run())
+
+
+def test_scope_dropping_the_connection_closes_clients_with_going_away():
+    async def run():
+        async with Setup() as s:
+            client = await s.client("c")
+            await client.send(11023)
+            await client.packet()
+            s.scope.live[0].close()  # someone connected to the scope directly: last connection wins
+            frame = await client.frame()
+            assert frame[0] == mux.OP_CLOSE and int.from_bytes(frame[1][:2], "big") == mux.CLOSE_GOING_AWAY
+    asyncio.run(run())
+
+
+def test_client_ping_gets_pong_and_header_follows_the_app():
+    async def run():
+        async with Setup() as s:
+            client = await s.client("c")
+            client.writer.write(mux.masked_frame(b"hi", mux.OP_PING))
+            await client.writer.drain()
+            assert await client.frame() == (mux.OP_PONG, b"hi")
+            await client.send(11023)
+            await client.packet()
+            assert s.relay.app_link.header[8] == s.relay.mux.client_id.encode()
+            assert (s.relay.app_link.header[1], s.relay.app_link.header[2], s.relay.app_link.header[3]) == (1, 7, 2)
+    asyncio.run(run())
+
+
+def test_off_by_default():
+    assert not mux.enabled({}) and mux.enabled({"DWARF3_MUX": "on"}) and not mux.enabled({"DWARF3_MUX": "off"})
+    assert Relay("127.0.0.1", log=SimpleNamespace(write=lambda **k: None)).mux is None
