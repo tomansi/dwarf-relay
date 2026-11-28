@@ -55,6 +55,12 @@ dwarf-relay proxy --log-dir data/proxy
 dwarf-relay nudge --angle 0 --length 0.8 --seconds 2
 ```
 
+### FTP passthrough
+
+Some tools read the scope's files over FTP and use one address for both control and files. Set `DWARF3_FTP=on` and they can use the relay's address for files too. It is off by default, because port 21 may be taken on the host. `DWARF3_FTP_PORT` changes the port.
+
+The relay carries only the FTP control channel. It refuses `EPSV` and `EPRT` itself, so the client falls back to `PASV`. The scope's reply to `PASV` carries the scope's own address, so the data connections go straight to the scope. The host running the client must be able to reach the scope directly. Passwords stay out of the log.
+
 The relay logs decoded traffic as JSONL. It redacts passwords from API replies, but UDP replies hold the MAC and serial number. Do not share these logs.
 
 ## MCP

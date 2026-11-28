@@ -80,7 +80,7 @@ class Metrics:
 def summary(event: dict) -> dict | None:
     """Pick the event fields for stdout. Payloads stay out, because they hold the site location."""
     kind = event.get("event")
-    if kind in ("upstream_failed", "ws_close", "ws_decode_error"):
+    if kind in ("upstream_failed", "ws_close", "ws_decode_error", "ftp_upstream_failed"):
         return {k: v for k, v in event.items() if k in ("event", "conn", "port", "source", "code", "reason", "error")}
     if kind == "open" and event.get("port") == 9900:
         return {"event": "control_open", "conn": event.get("conn"), "peer": event.get("peer")}

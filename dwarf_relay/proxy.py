@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import api
+from . import api, ftp
 from .client import ConnectionLost
 from .endpoints import ensure_token
 from .metrics import Metrics, command_name, summary
@@ -520,6 +520,10 @@ async def run(upstream: str, listen: str, log_dir: Path, mcp_port: int = 9902) -
     await asyncio.get_running_loop().create_datagram_endpoint(
         lambda: UdpRelay(upstream, CONTROL_PORT, log), local_addr=(listen, CONTROL_PORT)
     )
+    if ftp.enabled():
+        # Opt-in: tools that read files over FTP can then use the relay's address for files too.
+        await ftp.FtpRelay(upstream, log=log).serve(listen, ftp.port())
+        print(f"FTP passthrough on port {ftp.port()} (EPSV refused, data goes straight to the scope).", flush=True)
     token_file = ensure_token(log_dir)
     await api.serve(relay, upstream, listen, mcp_port)
     if token_file:
