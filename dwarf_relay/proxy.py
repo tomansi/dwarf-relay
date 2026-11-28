@@ -522,8 +522,8 @@ async def run(upstream: str, listen: str, log_dir: Path, mcp_port: int = 9902) -
     )
     if ftp.enabled():
         # Opt-in: tools that read files over FTP can then use the relay's address for files too.
-        await ftp.FtpRelay(upstream, log=log).serve(listen, ftp.port())
-        print(f"FTP passthrough on port {ftp.port()} (EPSV refused, data goes straight to the scope).", flush=True)
+        await ftp.FtpRelay(upstream, log=log, data_ports=ftp.pasv_ports()).serve(listen, ftp.port())
+        print(f"FTP passthrough on port {ftp.port()}, passive data through the relay.", flush=True)
     token_file = ensure_token(log_dir)
     await api.serve(relay, upstream, listen, mcp_port)
     if token_file:

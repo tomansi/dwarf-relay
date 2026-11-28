@@ -59,7 +59,7 @@ dwarf-relay nudge --angle 0 --length 0.8 --seconds 2
 
 Some tools read the scope's files over FTP and use one address for both control and files. Set `DWARF3_FTP=on` and they can use the relay's address for files too. It is off by default, because port 21 may be taken on the host. `DWARF3_FTP_PORT` changes the port.
 
-The relay carries only the FTP control channel. It refuses `EPSV` and `EPRT` itself, so the client falls back to `PASV`. The scope's reply to `PASV` carries the scope's own address, so the data connections go straight to the scope. The host running the client must be able to reach the scope directly. Passwords stay out of the log.
+The relay carries the control channel and the passive data connections. It rewrites the scope's `PASV` and `EPSV` replies to point at a port on the relay, and forwards that port to the scope's data port. FTP clients such as basic-ftp and Python's ftplib refuse a data address that differs from the control address, so the data has to come through the relay too. Active mode (`PORT`, `EPRT`) passes through unchanged. To keep the data ports in a range for a firewall, set `DWARF3_FTP_PASV_PORTS=50000-50100`. Passwords stay out of the log.
 
 The relay logs decoded traffic as JSONL. It redacts passwords from API replies, but UDP replies hold the MAC and serial number. Do not share these logs.
 
