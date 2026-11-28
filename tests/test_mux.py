@@ -220,6 +220,36 @@ def test_a_client_that_joins_later_gets_the_last_notification_of_each_kind():
     asyncio.run(run())
 
 
+def test_master_lock_from_a_client_is_answered_by_the_relay_and_never_reaches_the_scope():
+    async def run():
+        async with Setup() as s:
+            alpaca, app = await s.client("alpaca"), await s.client("app")
+            await alpaca.send(mux.CMD_SET_MASTER_LOCK, b"\x08\x01", type_=0)
+            reply = await alpaca.packet()
+            assert (reply.cmd, reply.type, reply.data, reply.client_id) == (mux.CMD_SET_MASTER_LOCK, 3, b"", "alpaca")
+            assert all(cmd != mux.CMD_SET_MASTER_LOCK for cmd, _ in s.scope.requests)
+            assert await app.nothing()
+    asyncio.run(run())
+
+
+def test_host_slave_notification_reaches_clients_without_the_lock():
+    async def run():
+        async with Setup() as s:
+            app = await s.client("app")
+            await app.send(11023)
+            await app.packet()
+            await s.scope.notify(mux.CMD_NOTIFY_HOST_SLAVE_MODE, b"\x10\x01")  # lock = true, as measured
+            await s.scope.notify(mux.CMD_NOTIFY_HOST_SLAVE_MODE, b"\x08\x01\x10\x01")  # mode 1, locked
+            first, second = await app.packet(), await app.packet()
+            assert (first.cmd, first.data) == (mux.CMD_NOTIFY_HOST_SLAVE_MODE, b"")
+            assert second.data == b"\x08\x01"  # the mode stays, the lock goes
+            late = await s.client("late")
+            await late.send(11027)
+            got = [await late.packet() for _ in range(2)]
+            assert [p.data for p in got if p.cmd == mux.CMD_NOTIFY_HOST_SLAVE_MODE] == [b"\x08\x01"]
+    asyncio.run(run())
+
+
 def test_the_relays_own_commands_share_the_connection_and_their_replies_reach_no_client():
     async def run():
         async with Setup() as s:

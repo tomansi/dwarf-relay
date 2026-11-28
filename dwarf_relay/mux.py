@@ -37,6 +37,9 @@ UPSTREAM_PING_S = 15.0
 CONNECT_TIMEOUT_S = 10.0
 CLOSE_GOING_AWAY, CLOSE_INTERNAL = 1001, 1011
 RELAY_OWNER = 0  # requests the relay itself sent (REST, MCP, inject)
+CMD_SET_MASTER_LOCK = 13004  # CMD_SYSTEM_SET_MASTERLOCK: a client claims the scope for itself
+CMD_NOTIFY_HOST_SLAVE_MODE = 15223  # HostSlaveMode { int32 mode = 1; bool lock = 2; }
+TYPE_REPLY = 3  # how the DWARF 3 answers requests (measured 28-11-2026)
 
 
 def enabled(env=os.environ) -> bool:
@@ -74,6 +77,30 @@ def close_payload(code: int, reason: str = "") -> bytes:
 
 def accept_key(key: str) -> str:
     return base64.b64encode(hashlib.sha1(key.strip().encode() + WS_GUID).digest()).decode()
+
+
+def varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | 0x80 if n else b)
+        if not n:
+            return bytes(out)
+
+
+def unlocked_host_mode(data: bytes) -> bytes:
+    """A HostSlaveMode body with the lock cleared and the mode kept.
+
+    Every client shares the relay's one connection, so none may be told that another holds the scope locked:
+    the DWARFLAB app treats that as being a slave and reconnects every 40 s."""
+    from .wire import parse
+
+    try:
+        mode = dict(parse(data)).get(1, 0)
+    except Exception:  # noqa: BLE001
+        mode = 0
+    return b"\x08" + varint(mode) if mode else b""
 
 
 def handshake_key(request: bytes) -> str | None:
@@ -300,6 +327,8 @@ class Mux:
             return []
 
     def _send_to(self, client: Downstream, packet) -> None:
+        if packet.cmd == CMD_NOTIFY_HOST_SLAVE_MODE and packet.type == TYPE_NOTIFICATION:
+            packet.data = unlocked_host_mode(packet.data)
         packet.client_id = client.client_id or ""
         client.send(server_frame(packet.SerializeToString()))
         self.forwarded += 1
@@ -436,6 +465,15 @@ class Mux:
         self._log_packet(client.conn, client.label, payload)
         client.sent += 1
         client.last_cmd = packet.cmd
+        if packet.cmd == CMD_SET_MASTER_LOCK and packet.type == TYPE_REQUEST:
+            # A client locking the scope would lock out every other client sharing this connection.
+            # The relay answers "done" itself and the scope never sees it.
+            self.relay.log.write(event="mux_master_lock_absorbed", conn=client.conn, data=packet.data.hex())
+            reply = base.WsPacket()
+            reply.CopyFrom(packet)
+            reply.type, reply.data = TYPE_REPLY, b""  # ComResponse with code 0: success
+            self._send_to(client, reply)
+            return True
         if packet.type == TYPE_REQUEST:
             self.expect(packet.cmd, client.conn)
             client.cmds[packet.cmd] = client.cmds.get(packet.cmd, 0) + 1
