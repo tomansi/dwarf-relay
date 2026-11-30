@@ -67,6 +67,8 @@ The scope serves one control connection at a time. While the DWARFLAB app holds 
 
 It is off by default. With it on, a client that talks to the scope directly while the relay holds it drops the relay, so point every client at the relay. `app_connected` in `status` then means any client from another host.
 
+Only one relay should stand in front of a scope, since two would keep dropping each other's connection to it. In this mode the relay answers a short UDP question on port 9903 and asks it before it starts. If another relay already answers for the same scope, the new one stops with a message saying where the other one is. A relay that appears later is logged as `relay_conflict`. Other programs can ask the same question with `dwarf_relay.presence.find_relays()` and use the relay they find instead of starting their own; `python -m dwarf_relay.presence [scope-ip]` lists the relays that answer. The question is a broadcast, so it stays in one subnet and needs host networking in Docker; `DWARF3_PRESENCE_TARGETS=host1,host2` adds hosts to ask directly, `DWARF3_PRESENCE_PORT` changes the port, and `DWARF3_PRESENCE=off` turns the check off.
+
 ### FTP passthrough
 
 Some tools read the scope's files over FTP and use one address for both control and files. Set `DWARF3_FTP=on` and they can use the relay's address for files too. It is off by default, because port 21 may be taken on the host. `DWARF3_FTP_PORT` changes the port.

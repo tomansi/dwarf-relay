@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import api, ftp, mux
+from . import __version__, api, ftp, mux, presence
 from .client import ConnectionLost
 from .endpoints import ensure_token
 from .metrics import Metrics, command_name, summary
@@ -524,6 +524,15 @@ async def probe_scope(relay: Relay, upstream: str, down_interval: float = 2.0, u
 async def run(upstream: str, listen: str, log_dir: Path, mcp_port: int = 9902) -> None:
     log = Log(log_dir / f"proxy-{datetime.now():%Y%m%d-%H%M%S}.jsonl")
     relay = Relay(upstream, log)
+    own_id = presence.new_id()
+    check_presence = mux.enabled() and presence.enabled()
+    if check_presence:
+        # One relay per scope: two would keep dropping each other's connection to it.
+        others = await presence.find_relays(upstream, own_id=own_id)
+        if others:
+            log.write(event="relay_conflict", others=[{"host": r["host"], "version": r.get("version")} for r in others])
+            print(presence.conflict_message(upstream, others), flush=True)
+            raise SystemExit(2)
     if mux.enabled():
         relay.mux = mux.Mux(relay, upstream)
         print("Multi-client mode: the relay holds the scope connection and shares it between all clients.", flush=True)
@@ -540,6 +549,12 @@ async def run(upstream: str, listen: str, log_dir: Path, mcp_port: int = 9902) -
     await api.serve(relay, upstream, listen, mcp_port)
     if token_file:
         print(f"API token is in {token_file}. Control endpoints need it. Set DWARF3_AUTH=off to turn that off.", flush=True)
+    if check_presence:
+        info = {"id": own_id, "scope": presence.scope_key(upstream), "version": __version__,
+                "ws_port": CONTROL_PORT, "ftp": ftp.port() if ftp.enabled() else None}
+        await presence.serve(info, listen)
+        relay.presence_watch = asyncio.create_task(presence.watch(upstream, own_id, log))
+        print(f"One relay per scope: answering on UDP {presence.port()}.", flush=True)
     probe = asyncio.create_task(probe_scope(relay, upstream))
     print(f"relay ready. Enter {os.environ.get('DWARF3_RELAY_IP') or local_ip(upstream)} in the app. MCP port {mcp_port}. Log: {log.path}", flush=True)
     await probe
