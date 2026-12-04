@@ -57,7 +57,7 @@ dwarf-relay nudge --angle 0 --length 0.8 --seconds 2
 
 ### Multi-client mode
 
-The scope serves one control connection at a time. While the DWARFLAB app holds it, every other client gets `4409 DEVICE_OCCUPIED`. Without the app, a new connection silently drops the previous one. Set `DWARF3_MUX=on` and the relay holds that one connection itself and shares it between all its clients: the app, an ASCOM/Alpaca driver such as dwarfAlp, a planner such as Nebulis, and the relay's own tools. Each client just uses the relay's address instead of the scope's.
+The scope serves one control connection at a time. While the DWARFLAB app holds it, every other client gets `4409 DEVICE_OCCUPIED`. Without the app, a new connection silently drops the previous one. Set `DWARF3_MUX=on` and the relay holds that one connection itself and shares it between all its clients: the app, an ASCOM/Alpaca driver such as dwarfAlp, a planning tool, and the relay's own tools. Each client just uses the relay's address instead of the scope's.
 
 - Requests go out with the relay's client id, because the scope serves only the first client id of a connection.
 - Each reply goes back only to the client that asked, with its own client id, in the order the requests were sent.
