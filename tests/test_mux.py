@@ -222,6 +222,34 @@ def test_a_client_that_joins_later_gets_the_last_notification_of_each_kind():
     asyncio.run(run())
 
 
+def test_event_notifications_from_an_earlier_session_are_not_replayed():
+    """Only the kinds the scope sends when the connection opens are state. A capture-progress notification sent
+    later, during a session that has since ended, must not reach a client that joins afterwards."""
+    async def run():
+        async with Setup() as s:
+            now = [1000.0]
+            s.relay.mux.clock = lambda: now[0]
+            first = await s.client("first")
+            await first.send(11023)
+            await first.packet()
+            await s.scope.notify(15203, b"\x08\x01")  # SD card: sent as the connection opens
+            await first.packet()
+            now[0] += mux.CONNECT_BURST_S + 60  # a capture session, much later
+            await s.scope.notify(15211, b"\x08\x09")  # an event of that session
+            await s.scope.notify(15203, b"\x08\x02")  # the SD card fills up
+            for _ in range(2):
+                await first.packet()
+            late = await s.client("late")
+            await late.send(11027)
+            got = [await late.packet() for _ in range(2)]
+            notes = {(p.cmd, p.data) for p in got if p.type == 2}
+            assert notes == {(15203, b"\x08\x02")}  # the latest state, and no old event
+            assert await late.nothing()
+            replay = [e for e in s.events.items if e.get("event") == "mux_replay"]
+            assert replay[-1]["cmds"] == [15203] and replay[-1]["skipped"] == [15211]
+    asyncio.run(run())
+
+
 def test_master_lock_from_a_client_is_answered_by_the_relay_and_never_reaches_the_scope():
     async def run():
         async with Setup() as s:

@@ -37,6 +37,7 @@ PENDING_TTL_S = 300.0  # a request with no reply by then is forgotten (a first G
 UPSTREAM_PING_S = 15.0
 CONNECT_TIMEOUT_S = 10.0
 MAX_TEXT_LOG = 300
+CONNECT_BURST_S = 5.0  # notifications the scope sends this soon after a connection opens describe its state
 CLOSE_GOING_AWAY, CLOSE_INTERNAL = 1001, 1011
 RELAY_OWNER = 0  # requests the relay itself sent (REST, MCP, inject)
 CMD_SET_MASTER_LOCK = 13004  # CMD_SYSTEM_SET_MASTERLOCK: a client claims the scope for itself
@@ -183,6 +184,12 @@ class Mux:
         self._idle_task: asyncio.Task | None = None
         self._closing = False
         self.last_notifications: dict[int, bytes] = {}  # last packet of each notification, for clients that join later
+        # Only the kinds the scope sends when a connection opens (battery, SD, temperatures, device state...) are
+        # replayed to a client that joins later. Event notifications (capture progress, a finished stack, a
+        # GOTO result) belong to the moment they happened: replaying an old one made the app believe a session
+        # that had already ended was still running.
+        self.connect_kinds: set[int] = set()
+        self._burst_until = 0.0
         self.forwarded = 0
         self.orphan_replies: dict[int, int] = {}  # replies nobody was waiting for, per cmd
         self.clock = time.monotonic
@@ -214,6 +221,8 @@ class Mux:
                 raise ConnectionError(f"scope refused the connection: {status.decode('latin-1')}")
             up = Upstream(reader, writer, stream)
             self.up = up
+            self.connect_kinds = set()
+            self._burst_until = self.clock() + CONNECT_BURST_S
             self._set_link(up)
             self.relay.log.write(event="mux_upstream_open", clients=len(self.clients))
             up.task = asyncio.create_task(self._read_upstream(up, frames))
@@ -270,6 +279,7 @@ class Mux:
         self._set_link(None)
         self.pending.clear()
         self.last_notifications.clear()
+        self.connect_kinds = set()
         self.relay.capture_running = False
         if up.ping_task:
             up.ping_task.cancel()
@@ -315,6 +325,8 @@ class Mux:
         self.relay.note_scope_packet(packet.cmd, self._fields(packet))
         self.relay._publish(payload)  # the relay's own clients (RelayClient) read every scope packet
         if packet.type == TYPE_NOTIFICATION:
+            if self.clock() <= self._burst_until:
+                self.connect_kinds.add(packet.cmd)
             self.last_notifications[packet.cmd] = payload
         owner = None if packet.type in (TYPE_REQUEST, TYPE_NOTIFICATION) else self._take_owner(packet.cmd)
         if owner is None and packet.type not in (TYPE_REQUEST, TYPE_NOTIFICATION):
@@ -516,9 +528,13 @@ class Mux:
         up.send(packet.SerializeToString())
         if first:
             # The scope sends its state notifications when a connection opens. A client that joins an open
-            # connection missed them, so it gets the last one of each, now that its client_id is known.
-            for note in list(self.last_notifications.values()):
-                self._send_to(client, base.WsPacket.FromString(note))
+            # connection missed them, so it gets the latest of each of those kinds, now that its client_id is
+            # known. Other notifications are events, not state, and are not replayed.
+            replay = [cmd for cmd in self.last_notifications if cmd in self.connect_kinds]
+            for cmd in replay:
+                self._send_to(client, base.WsPacket.FromString(self.last_notifications[cmd]))
+            self.relay.log.write(event="mux_replay", conn=client.conn, cmds=sorted(replay),
+                                 skipped=sorted(c for c in self.last_notifications if c not in self.connect_kinds))
         return True
 
     def _log_packet(self, conn: int, source: str, payload: bytes) -> None:
