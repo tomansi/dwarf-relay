@@ -387,6 +387,70 @@ def test_client_ping_gets_pong_and_header_follows_the_app():
     asyncio.run(run())
 
 
+def closed_port() -> int:
+    """A local port nothing listens on: connecting to it is refused, like a DWARF 3's 9900 while it boots."""
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def handshake_status(port: int) -> bytes:
+    """The status line a WebSocket handshake gets. Returns only once the server has closed the connection."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+                 + base64.b64encode(os.urandom(16)) + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    await writer.drain()
+    # read() returns once the server closes. Windows takes ~2 s to refuse a closed local port, Linux none.
+    data = await asyncio.wait_for(reader.read(), mux.CONNECT_TIMEOUT_S + 2)
+    writer.close()
+    return data.split(b"\r\n", 1)[0]
+
+
+def test_unreachable_scope_refuses_the_handshake_instead_of_accepting_and_dropping():
+    async def run():
+        async with Setup() as s:
+            s.relay.mux.upstream_port = closed_port()
+            status = await handshake_status(s.port)
+            assert b" 503 " in status + b" "  # never a 101 followed by a close
+            names = [e["event"] for e in s.events.items]
+            assert names.count("upstream_failed") == 1 and "mux_client_open" not in names
+    asyncio.run(run())
+
+
+def test_after_a_failure_clients_are_refused_at_once_until_the_hold_ends():
+    async def run():
+        async with Setup() as s:
+            now = [100.0]
+            s.relay.mux.clock = lambda: now[0]
+            scope_port, s.relay.mux.upstream_port = s.relay.mux.upstream_port, closed_port()
+            for _ in range(5):  # an app retrying at once, many times a second
+                status = await handshake_status(s.port)
+                assert b" 503 " in status + b" "
+            assert [e["event"] for e in s.events.items].count("upstream_failed") == 1  # one real attempt
+            s.relay.mux.upstream_port = scope_port  # the scope has finished booting
+            status = await handshake_status(s.port)
+            assert b" 503 " in status + b" "  # still inside the hold: refused without trying
+            now[0] += mux.RETRY_HOLD_S
+            client = await s.client("app")
+            await client.send(11023, b"up")
+            assert (await client.packet()).data == b"up"
+            opened = [e for e in s.events.items if e["event"] == "mux_upstream_open"]
+            assert len(opened) == 1 and opened[0]["held"] == 5
+    asyncio.run(run())
+
+
+def test_letting_go_of_an_idle_scope_is_logged_as_no_clients():
+    async def run():
+        async with Setup(idle=0.1) as s:
+            client = await s.client("c")
+            client.close()
+            await asyncio.sleep(0.4)
+            end = [e for e in s.events.items if e["event"] == "mux_upstream_end"][-1]
+            assert (end["code"], end["reason"]) == (1000, "no clients")
+    asyncio.run(run())
+
+
 def test_off_by_default():
     assert not mux.enabled({}) and mux.enabled({"DWARF3_MUX": "on"}) and not mux.enabled({"DWARF3_MUX": "off"})
     assert Relay("127.0.0.1", log=SimpleNamespace(write=lambda **k: None)).mux is None

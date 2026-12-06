@@ -38,7 +38,11 @@ UPSTREAM_PING_S = 15.0
 CONNECT_TIMEOUT_S = 10.0
 MAX_TEXT_LOG = 300
 CONNECT_BURST_S = 5.0  # notifications the scope sends this soon after a connection opens describe its state
-CLOSE_GOING_AWAY, CLOSE_INTERNAL = 1001, 1011
+# After a failed attempt to reach the scope, new clients are refused at once for this long. While a DWARF 3
+# boots, port 9900 refuses connections for a few seconds, and the app retries at once each time: 149 tries
+# in 14 s were seen on 06-12-2026.
+RETRY_HOLD_S = 2.0
+CLOSE_GOING_AWAY = 1001
 RELAY_OWNER = 0  # requests the relay itself sent (REST, MCP, inject)
 CMD_SET_MASTER_LOCK = 13004  # CMD_SYSTEM_SET_MASTERLOCK: a client claims the scope for itself
 CMD_NOTIFY_HOST_SLAVE_MODE = 15223  # HostSlaveMode { int32 mode = 1; bool lock = 2; }
@@ -153,6 +157,14 @@ class Downstream:
             self.closed = True
 
 
+class ScopeUnreachable(ConnectionError):
+    """The scope could not be reached a moment ago, so this client is refused without trying again."""
+
+    def __init__(self, error: str, held: bool = False):
+        super().__init__(error)
+        self.held = held
+
+
 class Upstream:
     """The relay's own connection to the scope."""
 
@@ -193,6 +205,9 @@ class Mux:
         self.forwarded = 0
         self.orphan_replies: dict[int, int] = {}  # replies nobody was waiting for, per cmd
         self.clock = time.monotonic
+        self._retry_after = 0.0  # after a failed attempt, clients are refused at once until then
+        self._last_error = ""
+        self._held = 0  # clients refused at once since the last attempt, for the log
 
     # ---- upstream ----
 
@@ -200,34 +215,51 @@ class Mux:
         async with self._connecting:
             if self.up is not None:
                 return self.up
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.upstream_host, self.upstream_port), CONNECT_TIMEOUT_S)
-            key = base64.b64encode(os.urandom(16)).decode()
-            writer.write((f"GET / HTTP/1.1\r\nHost: {self.upstream_host}:{self.upstream_port}\r\n"
-                          "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                          f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-            await writer.drain()
-            stream = self._WsStream()
-            frames = []
-            while stream.handshake is None:
-                chunk = await asyncio.wait_for(reader.read(65536), CONNECT_TIMEOUT_S)
-                if not chunk:
-                    writer.close()
-                    raise ConnectionError("scope closed during the handshake")
-                frames = stream.feed(chunk)
-            status = stream.handshake.split(b"\r\n", 1)[0]
-            if b" 101 " not in status + b" ":
+            if self.clock() < self._retry_after:
+                self._held += 1
+                raise ScopeUnreachable(self._last_error, held=True)
+            try:
+                return await self._open_upstream()
+            except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
+                self._retry_after = self.clock() + RETRY_HOLD_S
+                self._last_error = str(exc) or type(exc).__name__
+                raise
+
+    async def _open_upstream(self) -> Upstream:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(self.upstream_host, self.upstream_port), CONNECT_TIMEOUT_S)
+        key = base64.b64encode(os.urandom(16)).decode()
+        writer.write((f"GET / HTTP/1.1\r\nHost: {self.upstream_host}:{self.upstream_port}\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        await writer.drain()
+        stream = self._WsStream()
+        frames = []
+        while stream.handshake is None:
+            chunk = await asyncio.wait_for(reader.read(65536), CONNECT_TIMEOUT_S)
+            if not chunk:
                 writer.close()
-                raise ConnectionError(f"scope refused the connection: {status.decode('latin-1')}")
-            up = Upstream(reader, writer, stream)
-            self.up = up
-            self.connect_kinds = set()
-            self._burst_until = self.clock() + CONNECT_BURST_S
-            self._set_link(up)
-            self.relay.log.write(event="mux_upstream_open", clients=len(self.clients))
-            up.task = asyncio.create_task(self._read_upstream(up, frames))
-            up.ping_task = asyncio.create_task(self._ping_upstream(up))
-            return up
+                raise ConnectionError("scope closed during the handshake")
+            frames = stream.feed(chunk)
+        status = stream.handshake.split(b"\r\n", 1)[0]
+        if b" 101 " not in status + b" ":
+            writer.close()
+            raise ConnectionError(f"scope refused the connection: {status.decode('latin-1')}")
+        up = Upstream(reader, writer, stream)
+        self.up = up
+        self.connect_kinds = set()
+        self._burst_until = self.clock() + CONNECT_BURST_S
+        self._set_link(up)
+        self._retry_after, self._last_error = 0.0, ""
+        self.relay.log.write(event="mux_upstream_open", clients=len(self.clients), **self._take_held())
+        up.task = asyncio.create_task(self._read_upstream(up, frames))
+        up.ping_task = asyncio.create_task(self._ping_upstream(up))
+        return up
+
+    def _take_held(self) -> dict:
+        """How many clients were refused at once since the last log line, if any."""
+        held, self._held = self._held, 0
+        return {"held": held} if held else {}
 
     def _set_link(self, up: Upstream | None) -> None:
         """Let the relay's inject() and RelayClient use the upstream connection."""
@@ -419,6 +451,19 @@ class Mux:
             writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             writer.close()
             return
+        # Reach the scope before accepting the client. If the relay answered 101 first and then closed, a
+        # client would see "connected, then dropped" and retry at once, many times a second while the scope
+        # boots. Refusing the handshake looks like the scope itself refusing, as the app expects.
+        try:
+            await self.ensure_upstream()
+        except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
+            if not getattr(exc, "held", False):
+                self.relay.log.write(event="upstream_failed", conn=conn, port=CONTROL_PORT, peer=str(peer),
+                                     error=str(exc) or type(exc).__name__, **self._take_held())
+            writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n"
+                         b"Server: libhv/1.3.3\r\n\r\n")
+            writer.close()
+            return
         # The same headers as the scope's own server (libhv/1.3.3), so a client sees no difference.
         writer.write(("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nContent-Length: 0\r\n"
                       f"Date: {formatdate(usegmt=True)}\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n"
@@ -430,12 +475,6 @@ class Mux:
         self.relay.log.write(event="ws_handshake", conn=conn, source=client.label,
                              text="\r\n".join(l for l in stream.handshake.decode("latin-1").split("\r\n")
                                                if not l.lower().startswith("sec-websocket-key")))
-        try:
-            await self.ensure_upstream()
-        except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
-            self.relay.log.write(event="upstream_failed", conn=conn, port=CONTROL_PORT, error=str(exc) or type(exc).__name__)
-            client.close(CLOSE_INTERNAL, "scope not reachable")
-            return
         self.clients[conn] = client
         self._cancel_idle()
         self._update_metric()
@@ -572,6 +611,8 @@ class Mux:
                 up.send(close_payload(1000, "no clients"), OP_CLOSE)
             except (ConnectionError, OSError, RuntimeError):
                 pass
+            # The relay let go of the scope on purpose: log it as such, not as a lost connection.
+            up.close_code, up.close_reason = up.close_code or 1000, up.close_reason or "no clients"
             self._upstream_gone(up)
 
     async def close(self) -> None:
